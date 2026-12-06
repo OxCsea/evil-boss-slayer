@@ -27,6 +27,7 @@
   let timer;
   let clockInterval;
   let pace = ui('pace').value;
+  let autoplay = null;
   document.documentElement.dataset.pace = pace;
   let galleryCategory = '';
   let galleryDeck = 'all';
@@ -616,7 +617,7 @@
     portrait.title = choice?.label ?? '';
     title.replaceChildren(node('strong',name));
     if (eliminated) title.append(node('span','已出局'));
-    else if (pending?.cue && pending.actor===id) title.append(node('span',pending.response?'等你响应':'待选择','acting-tag'));
+    else if (!autoplay && pending?.cue && pending.actor===id) title.append(node('span',pending.response?'等你响应':'待选择','acting-tag'));
     else if (activeCue?.actor===id) title.append(node('span','效果来源','acting-tag'));
     else if (isActing) title.append(node('span',pending && !pending.instruction && !pending.board && !pending.target?'待选择':tickReason==='card'?'出牌中':view.phase,'acting-tag'));
     else if (id==='peer') title.append(node('span',view.identity?(view.identity==='good'?'真·搭子':'笑面虎'):'立场未知'));
@@ -672,7 +673,7 @@
     return tickReason==='card' && view.last ? view.last.actor : view.who;
   }
 
-  function targetOptions() { return pending?.target ? pending.options : []; }
+  function targetOptions() { return !autoplay && pending?.target ? pending.options : []; }
 
   function findLink(pair) {
     if (!pair || pair[0]===pair[1]) return undefined;
@@ -717,7 +718,7 @@
     edge('pc','我 ↔ 同事',view.distance.pc);
     const last = view.last;
     const event = ui('event');
-    event.closest('.board').classList.toggle('is-targeting',Boolean(pending?.target));
+    event.closest('.board').classList.toggle('is-targeting',Boolean(!autoplay && pending?.target));
     event.classList.toggle('effect-caption',Boolean(activeCue));
     if (pending?.target) {
       event.textContent = pending.title;
@@ -950,7 +951,7 @@
     const completeLanding = ()=>{
       spot.hidden = true;
       OfficeAudio.play('land');
-      if (mode==='read' || mode==='pause') {
+      if (currentPace()==='read' || currentPace()==='pause') {
         step();
         return;
       }
@@ -965,7 +966,7 @@
     const x = to.left+to.width/2-from.left-from.width/2;
     const y = to.top+to.height/2-from.top-from.height/2;
     const scale = Math.min(to.width/from.width,to.height/from.height,1);
-    const duration = mode==='read' ? 420 : mode==='fast' ? 100 : 180;
+    const duration = mode==='read' ? 420 : mode==='turbo' ? 45 : mode==='fast' ? 100 : 180;
     const animation = preview.animate([
       {transform:'none',opacity:1},
       {transform:`translate(${x}px,${y}px) scale(${scale})`,opacity:.4},
@@ -1112,7 +1113,7 @@
   }
 
   function select(uid) {
-    if (pending?.target) return;
+    if (autoplay || pending?.target) return;
     if (pending?.board && pending.options.some((option)=>option.value===uid)) {
       answer(uid);
       return;
@@ -1151,7 +1152,7 @@
     const scroll = field.scrollLeft;
     ui('hand-count').textContent = view.outcome ? `${player.handCount} 张 · 对局结束`
       : `${player.handCount} / ${player.limit} 张${player.handCount>player.limit?` · 下班弃 ${player.handCount-player.limit} 张`:''}`;
-    const choices = pending?.options ?? [];
+    const choices = autoplay ? [] : pending?.options ?? [];
     if (cardPreview?.handCard) clearCardPreview();
     field.replaceChildren(...player.hand.map((card)=>{
       const element = face(card.code,(event)=>{
@@ -1159,8 +1160,9 @@
         else select(card.uid);
       },'compact');
       element.dataset.uid = card.uid;
+      element.disabled = Boolean(autoplay);
       const offered = choices.some((choice)=>choice.value===card.uid);
-      const playable = pending?.target ? pending.uid===card.uid : offered && (pending?.board || pending?.response) && !pending?.count;
+      const playable = !autoplay && (pending?.target ? pending.uid===card.uid : offered && (pending?.board || pending?.response) && !pending?.count);
       const payable = canPayWith(choices,card.uid);
       element.classList.toggle('legal',Boolean(playable));
       element.classList.toggle('selectable',payable || offered && !playable);
@@ -1175,6 +1177,10 @@
   }
 
   function answer(value) {
+    if (!autoplay) commitChoice(value);
+  }
+
+  function commitChoice(value) {
     if (!pending) return;
     if (pending.count) {
       if (!Array.isArray(value) || (!value.length && !pending.optional) || value.length && value.length!==pending.count || new Set(value).size!==value.length || value.some((uid)=>!pending.options.some((option)=>option.value===uid))) return;
@@ -1203,6 +1209,10 @@
       }
       return;
     }
+    if (autoplay) {
+      area.replaceChildren(...(pending ? [node('p',pending.title,'hint')] : []));
+      return;
+    }
     const card = view.roles.you.hand.find((entry)=>picked.includes(entry.uid));
     const payable = card && pending && canPayWith(pending.options,card.uid);
     const isLegal = card && (pending?.target ? pending.uid===card.uid : payable || pending?.options.some((entry)=>entry.value===card.uid));
@@ -1210,8 +1220,7 @@
     const reason = usedKind ? `本回合已用过${quotaNames[OfficeGame.activeKind(card.code)]}。`
         : card && !isLegal ? OfficeGame.responseOnly(card.code) ? '仅响应 · 当前没有这张牌的响应机会。' : pending ? '当前步骤不能使用这张牌。' : '' : '';
     if (!pending) {
-      area.replaceChildren(node('p',activeCue ? activeCue.title : `${NAMES[view.who]} · ${view.phase}阶段`, 'hint'));
-      if (reason) area.append(node('p',reason,'hint'));
+      area.replaceChildren();
       if (card) area.append(button('完整牌面',()=>inspect(card.code)));
       return;
     }
@@ -1365,8 +1374,14 @@
     if (ui('actor').textContent!==actor) ui('actor').textContent = actor;
     ui('boss-count').textContent = view.decks.B;
     ui('shared-count').textContent = view.decks.S;
-    const quotas = view.who==='boss' ? ['main','heavy'] : ['pressure','work'];
-    ui('quota').textContent = view.outcome ? '' : [ `${NAMES[view.who]}主动出牌 ${view.actions}/${view.actionLimit}`, ...quotas.map((kind)=>`${quotaNames[kind]} ${Number(view.spent.includes(kind))}/1`) ].join(' · ');
+    const playerChoice = Boolean(pending && !pending.instruction && !autoplay && !view.outcome);
+    const quota = ui('quota');
+    quota.hidden = !(playerChoice && view.who==='you' && isActiveChoice());
+    quota.textContent = quota.hidden ? '' : [
+      `你主动出牌 ${view.actions}/${view.actionLimit}`,
+      ...['pressure','work'].map((kind)=>`${quotaNames[kind]} ${Number(view.spent.includes(kind))}/1`),
+    ].join(' · ');
+    ui('autoplay-toggle').classList.toggle('is-action-ready',playerChoice);
     for (const id of Object.keys(positions)) renderSeat(id,view);
     renderCenter(view);
     renderRoundPlays(view);
@@ -1404,25 +1419,25 @@
       clock.prompt = pending;
       clock.promptLeft = (optional ? RULES.responseSeconds : RULES.requiredSeconds) * 1000;
     }
-    const reading = tickReason==='result';
-    const isResponse = pending?.response || pending?.cue && optional;
-    ui('response-meter').hidden = !isResponse;
-    if (tickReason==='cue' || reading) {
-      field.hidden = false;
-      field.textContent = reading ? (reviewHold()?'读完点继续':'阅读结算') : '展示牌效';
-      field.classList.remove('urgent');
+    if (autoplay) {
+      ui('response-meter').hidden = true;
+      field.hidden = true;
       return;
     }
-    field.hidden = !playStage && !separateChoice;
-    if (field.hidden) return;
+    const isResponse = pending?.response || pending?.cue && optional;
+    ui('response-meter').hidden = !isResponse;
+    field.hidden = !(separateChoice || playStage && isActiveChoice());
+    if (tickReason==='cue' || tickReason==='result' || !playStage && !separateChoice) return;
     const paused = ui('dialog').open || pace==='pause';
     if (!paused && separateChoice && !newPrompt) clock.promptLeft -= elapsed;
     const thinking = isActiveChoice() || (!pending && tickReason==='think');
     if (!paused && playStage && thinking && !state.playExpired) clock.playLeft -= elapsed;
     const remaining = Math.max(0,Math.ceil((separateChoice ? clock.promptLeft : clock.playLeft) / 1000));
-    const label = !separateChoice ? '出牌' : isResponse ? '响应' : '选择';
-    field.textContent = paused ? '计时暂停' : `${label} ${remaining} 秒`;
-    field.classList.toggle('urgent',remaining<=5 && !paused);
+    if (!field.hidden) {
+      const label = !separateChoice ? '出牌' : isResponse ? '响应' : '选择';
+      field.textContent = paused ? '计时暂停' : `${label} ${remaining} 秒`;
+      field.classList.toggle('urgent',remaining<=5 && !paused);
+    }
     if (isResponse) ui('response-progress').value = Math.max(0,clock.promptLeft)/((optional?RULES.responseSeconds:RULES.requiredSeconds)*10);
     if (paused || remaining>0) return;
     if (separateChoice) answer(OfficeGame.timedChoice(state,pending));
@@ -1450,30 +1465,46 @@
     pausePlayback();
     playback = null;
     playbackControls();
-    if (tickReason==='card') landSpotlight(state.last);
+    if (autoplay==='instant') finishAutoplay();
+    else if (autoplay && pending) commitChoice(OfficeGame.autoChoice(state,pending));
+    else if (tickReason==='card') landSpotlight(state.last);
     else step();
+  }
+
+  function finishAutoplay() {
+    let next = iterator.next(pending ? OfficeGame.autoChoice(state,pending) : undefined);
+    while (!next.done && next.value.reason!=='gameover') {
+      const event = next.value;
+      next = iterator.next(event.type==='choice' ? OfficeGame.autoChoice(state,event) : undefined);
+    }
+    pending = null;
+    picked = [];
+    narrated = state.log.length;
+    ui('delta-layer').replaceChildren();
+    presentStep(next);
   }
 
   function reviewHold() {
     return currentPace()==='read' && tickReason==='result' && state.story?.hasAI;
   }
 
-  function currentPace() { return state?.lesson ? 'normal' : pace; }
+  function currentPace() { return state?.lesson ? 'normal' : autoplay ?? pace; }
 
   const normalDelays = { cue:180, card:480, landed:500, draw:760, result:950, think:300, pass:350 };
   const aiDelays = { card:800, landed:800 };
   const readingDelays = { cue:1650, card:2000, draw:1050, result:4200, think:700, pass:850 };
 
   function presentationDelay(reason,mode) {
+    if (mode==='instant') return 1;
     const actor = state.last?.actor;
     const configured = (actor==='boss' || actor==='peer' ? aiDelays[reason] : undefined) ?? normalDelays[reason];
     if (mode==='read') return readingDelays[reason] ?? configured ?? 300;
     const delay = configured ?? 180;
-    return mode==='fast' ? delay / 2 : delay;
+    return mode==='turbo' ? delay / 8 : mode==='fast' ? delay / 2 : delay;
   }
 
   function schedulePlayback() {
-    playback = { left:presentationDelay(tickReason,currentPace()), started:null };
+    playback = { left:presentationDelay(pending ? 'think' : tickReason,currentPace()), started:null };
     resumePlayback();
     playbackControls();
     updateClock();
@@ -1515,7 +1546,8 @@
           : ui('decision').querySelector('.tutorial-inspect, .primary:not(:disabled)');
         control?.focus({preventScroll:true});
       }
-      updateClock();
+      if (autoplay) schedulePlayback();
+      else updateClock();
       return;
     }
     activeCue = next.value.cue;
@@ -1526,7 +1558,9 @@
       const cue = state.outcome==='win' ? 'win' : ['loss','promotion'].includes(state.outcome) ? 'loss' : 'drawResult';
       OfficeAudio.play(cue);
       if (!state.lesson) {
+        autoplay = null;
         matchResult ??= recordMatch(state.outcome);
+        syncPlaybackMode();
         render();
         openMatchResult({ offerConsent:true });
         return;
@@ -1598,6 +1632,7 @@
 
   function returnToOpening() {
     stopPresentation();
+    autoplay = null;
     clearInterval(clockInterval);
     clockInterval = undefined;
     state = undefined;
@@ -1614,12 +1649,13 @@
     ui('opening').hidden = true;
     ui('game').hidden = false;
     ui('game').toggleAttribute('data-tutorial',tutorial);
-    root.dataset.pace = tutorial ? 'normal' : pace;
+    autoplay = null;
     OfficeAudio.unlock('start');
     stopPresentation();
     if (ui('dialog').open) ui('dialog').close();
     matchResult = undefined;
     state = tutorial ? OfficeGame.tutorialGame() : OfficeGame.game();
+    syncPlaybackMode();
     iterator = tutorial ? OfficeGame.practice(state) : OfficeGame.drive(state);
     pending = null;
     picked = [];
@@ -1684,20 +1720,71 @@
     const inspectingCard = playback && tickReason==='card' && mode==='pause';
     const location = inspectingCard ? ui('spotlight-actions') : nextButtonHome;
     if (nextButton.parentElement!==location) location.append(nextButton);
-    nextButton.hidden = Boolean(state?.lesson) || !playback || (tickReason!=='result' && mode!=='pause');
+    nextButton.hidden = Boolean(state?.lesson || autoplay) || !playback || (tickReason!=='result' && mode!=='pause');
     nextButton.textContent = inspectingCard ? '收牌并继续' : mode==='pause' ? '下一步' : '继续';
   }
 
-  ui('pace').addEventListener('change',()=>{
+  function syncPlaybackMode() {
+    const active = Boolean(autoplay);
+    const tutorial = ui('game').hasAttribute('data-tutorial');
+    const toggle = ui('autoplay-toggle');
+    toggle.hidden = Boolean(tutorial || matchResult);
+    toggle.textContent = active ? '取消托管' : '托管';
+    toggle.setAttribute('aria-pressed',String(active));
+    const select = ui('pace');
+    for (const option of select.querySelectorAll('[data-manual], [data-autoplay]')) {
+      option.hidden = option.disabled = option.hasAttribute('data-autoplay') ? !active : active;
+    }
+    select.value = autoplay ?? pace;
+    root.dataset.pace = tutorial ? 'normal' : currentPace();
+  }
+
+  function setPlaybackMode(manual,automatic) {
     updateClock();
     const previous = currentPace();
     pausePlayback();
-    pace = ui('pace').value;
-    if (playback) playback.left *= presentationDelay(tickReason,currentPace())/presentationDelay(tickReason,previous);
-    root.dataset.pace = currentPace();
+    const toggled = Boolean(autoplay)!==Boolean(automatic);
+    pace = manual;
+    autoplay = automatic;
+    syncPlaybackMode();
+    if (pending) {
+      playback = autoplay ? { left:presentationDelay('think',currentPace()), started:null } : null;
+    } else if (playback) {
+      playback.left *= presentationDelay(tickReason,currentPace())/presentationDelay(tickReason,previous);
+    }
+    if (toggled) {
+      picked = pending?.uid && !autoplay ? [pending.uid] : [];
+      clearCardPreview();
+      clearProjections();
+      previewOption = undefined;
+      render();
+    }
     resumePlayback();
     playbackControls();
     updateClock();
+  }
+
+  ui('autoplay-toggle').addEventListener('click',()=>{
+    if (!state || state.lesson || matchResult) return;
+    if (autoplay) {
+      setPlaybackMode(pace,null);
+      return;
+    }
+    const speeds = node('div',undefined,'result-actions');
+    for (const [mode,label] of [['normal','正常 1 倍'],['fast','加快 2 倍'],['turbo','飞快 8 倍'],['instant','直接看结果']]) {
+      speeds.append(button(label,()=>{
+        setPlaybackMode(pace,mode);
+        ui('dialog').close();
+      },mode==='instant'?'primary':undefined));
+    }
+    modal('托管节奏',[node('p','系统会接手出牌、响应和弃牌。直接关闭窗口会以 2 倍速继续。'),speeds]);
+    setPlaybackMode(pace,'fast');
+  });
+
+  ui('pace').addEventListener('change',()=>{
+    const mode = ui('pace').value;
+    if (autoplay) setPlaybackMode(pace,mode);
+    else setPlaybackMode(mode,null);
   });
   nextButton.addEventListener('click',advancePlayback);
   for (const id of Object.keys(links)) {
@@ -1710,12 +1797,12 @@
     trackPreview(element,choice);
   }
   document.addEventListener('contextmenu',(event)=>{
-    if (!pending?.target || ui('dialog').open) return;
+    if (autoplay || !pending?.target || ui('dialog').open) return;
     event.preventDefault();
     answer('pass');
   });
   document.addEventListener('keydown',(event)=>{
-    if (event.key==='Escape' && pending?.target && !ui('dialog').open) answer('pass');
+    if (event.key==='Escape' && !autoplay && pending?.target && !ui('dialog').open) answer('pass');
   });
   function isPhoneLayout() {
     const device = root.dataset.toyDevice;

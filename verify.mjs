@@ -714,7 +714,7 @@ function simulate(build,checkOpening,startSeed) {
     let turnsAfterLow=0;
     let knockedOutFromFull=false;
     const attackTurns=new Set();
-    run(build.drive(s),s,(request)=>build.test.chooseAI(s,P,request),(event)=>{
+    run(build.drive(s),s,(request)=>build.autoChoice ? build.autoChoice(s,request) : build.test.chooseAI(s,P,request),(event)=>{
       if (build.RULES.activeCards) assert.ok(s.actions<=build.RULES.activeCards);
       for (const entry of s.log.slice(logIndex)) {
         if (entry.text===`第 ${entry.round} 轮 · 你的回合。`) ownTurn++;

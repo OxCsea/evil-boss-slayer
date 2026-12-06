@@ -1548,6 +1548,11 @@ const OfficeGame = (() => {
     return mayDecline ? request.count?[]:'pass':chooseAI(s,P,request);
   }
 
-  return {game,drive,tutorialGame,practice,publicView,cardName,NAMES,RULES,expireTurn,timedChoice,activeKind,responseOnly,projectCard,exchangeDetails,
+  function autoChoice(s,request) {
+    // Cancelling target selection returns humans to their hand. The bot commits to a valid target.
+    return chooseAI(s,P,request.target ? { ...request, options:request.options.filter(({value})=>value!=='pass') } : request);
+  }
+
+  return {game,drive,tutorialGame,practice,publicView,cardName,NAMES,RULES,expireTurn,timedChoice,autoChoice,activeKind,responseOnly,projectCard,exchangeDetails,
     test:{B,P,C,chooseAI,targets,moves,execute,bossEffect,damage,relation,distance,add,grant,handLimit,clockIn,beginRound,payment,gear,againstBoss,terminal,gather,settleDebts,drawPhase}};
 })();

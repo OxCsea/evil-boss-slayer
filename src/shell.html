@@ -41,7 +41,7 @@
         <div><dt>共用牌堆</dt><dd id="shared-count"></dd></div>
       </dl>
       <div class="turn-context" role="status"><b id="round"></b><span id="actor"></span></div>
-      <label class="pace-control">节奏 <select id="pace"><option value="normal" selected>正常 (1x)</option><option value="read">细看（等你继续）</option><option value="fast">快速 (2x)</option><option value="pause">暂停观察</option></select></label>
+      <label class="pace-control">节奏 <select id="pace"><option value="normal" selected>正常 (1x)</option><option value="read" data-manual>细看（等你继续）</option><option value="fast">快速 (2x)</option><option value="pause" data-manual>暂停观察</option><option value="turbo" data-autoplay hidden disabled>飞快 (8x)</option><option value="instant" data-autoplay hidden disabled>直接看结果</option></select></label>
     </div>
     <section class="board" aria-label="三人牌桌">
       <div id="boss" class="seat boss"><div id="boss-plays" class="round-plays" aria-label="领导本轮出牌"></div></div>
@@ -59,7 +59,16 @@
         <div class="player-edges"><button type="button" class="edge" id="bp" disabled></button><button type="button" class="edge" id="pc" disabled></button></div>
       </div>
       <section class="player-zone" aria-label="手牌与操作">
-        <div class="hand-heading"><div class="hand-title"><strong>我的手牌</strong><span id="hand-count"></span></div><div class="play-metrics"><span id="quota" class="quota"></span><span id="clock" class="clock" role="timer" hidden></span></div></div>
+        <div class="hand-heading">
+          <div class="hand-title"><strong>我的手牌</strong><span id="hand-count"></span></div>
+          <div class="play-metrics">
+            <span id="quota" class="quota" hidden></span>
+            <div class="play-controls">
+              <span id="clock" class="clock" role="timer" hidden></span>
+              <button id="autoplay-toggle" type="button" aria-pressed="false" hidden>托管</button>
+            </div>
+          </div>
+        </div>
         <div class="hand" id="hand" aria-label="手牌"></div>
         <div class="decision" id="decision" aria-live="polite"></div>
       </section>
