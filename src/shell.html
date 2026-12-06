@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#242018">
+<title>职场牛马杀</title>
+<link rel="stylesheet" href="./style.css">
+<script defer src="./script.js"></script>
+</head>
+<body>
+  <div id="game-stage" class="game-stage">
+  <div class="game-viewport">
+  <main id="opening" class="opening">
+    <div class="opening-hero">
+      <img class="opening-cover" src="./images/cover.jpg" width="1200" height="900" alt="职场牛马杀 · 单机卡牌游戏">
+      <div class="opening-ranks">
+        <p class="opening-metric opening-leader" id="opening-leader" aria-live="polite" hidden>全站榜首 <strong id="opening-leader-count"></strong></p>
+        <div class="opening-ranking-row">
+          <p class="opening-metric opening-stats" aria-live="polite">击败领导 <strong id="opening-wins">0</strong> 次</p>
+          <button id="opening-rankings" type="button">查看排名</button>
+        </div>
+      </div>
+    </div>
+    <div class="opening-actions">
+      <button id="start-tutorial" type="button">新手教程</button>
+      <button id="start-game" type="button">开始游戏</button>
+    </div>
+  </main>
+  <main id="game" class="game-shell" hidden>
+    <header class="masthead">
+      <div class="title-group"><span class="brand-stamp" aria-hidden="true">局</span><h1 id="game-title" tabindex="-1">职场牛马杀</h1></div>
+      <nav aria-label="牌桌工具">
+        <button id="learn" type="button">玩法</button><button id="library" type="button">牌谱</button><button id="top-log" type="button">战报</button>
+        <button id="sound-toggle" type="button" aria-label="音效" aria-pressed="true" hidden>音效开</button><button id="restart" type="button">重开</button>
+      </nav>
+    </header>
+    <div class="round-bar" aria-label="回合进度">
+      <dl class="deck-counts" aria-label="牌堆余量">
+        <div><dt>领导牌堆</dt><dd id="boss-count"></dd></div>
+        <div><dt>共用牌堆</dt><dd id="shared-count"></dd></div>
+      </dl>
+      <div class="turn-context" role="status"><b id="round"></b><span id="actor"></span></div>
+      <label class="pace-control">节奏 <select id="pace"><option value="normal" selected>正常 (1x)</option><option value="read">细看（等你继续）</option><option value="fast">快速 (2x)</option><option value="pause">暂停观察</option></select></label>
+    </div>
+    <section class="board" aria-label="三人牌桌">
+      <div id="boss" class="seat boss"><div id="boss-plays" class="round-plays" aria-label="领导本轮出牌"></div></div>
+      <div id="peer" class="seat peer"><div id="peer-plays" class="round-plays" aria-label="同事本轮出牌"></div></div>
+      <div class="center">
+        <button type="button" class="edge" id="bc" disabled></button>
+        <div class="exchange-panel" aria-label="当前交锋"><p class="event" id="event" aria-live="polite"></p><dl id="exchange-details" class="exchange-details" hidden></dl><label id="response-meter" class="response-meter" hidden><span>是否响应</span><progress id="response-progress" max="100" value="100"></progress></label><button type="button" id="story-next" hidden>继续</button></div>
+      </div>
+      <div class="you-row">
+        <div id="you" class="seat you"></div>
+        <section class="player-plays" aria-labelledby="player-plays-title">
+          <h2 id="player-plays-title">我本轮打出的牌</h2>
+          <div id="you-plays" class="round-plays single-row"></div>
+        </section>
+        <div class="player-edges"><button type="button" class="edge" id="bp" disabled></button><button type="button" class="edge" id="pc" disabled></button></div>
+      </div>
+      <section class="player-zone" aria-label="手牌与操作">
+        <div class="hand-heading"><div class="hand-title"><strong>我的手牌</strong><span id="hand-count"></span></div><div class="play-metrics"><span id="quota" class="quota"></span><span id="clock" class="clock" role="timer" hidden></span></div></div>
+        <div class="hand" id="hand" aria-label="手牌"></div>
+        <div class="decision" id="decision" aria-live="polite"></div>
+      </section>
+      <section id="tutorial-cards" class="tutorial-cards" aria-label="四类卡牌示例" hidden></section>
+      <section id="tutorial" class="tutorial" aria-label="新手教程" hidden>
+        <div class="tutorial-copy" role="status">
+          <span id="tutorial-progress" class="tutorial-progress"></span>
+          <div class="tutorial-caption"><strong id="tutorial-title"></strong><p id="tutorial-hint"></p></div>
+        </div>
+        <div class="tutorial-actions">
+          <button id="tutorial-back" type="button">上一步</button>
+          <button id="tutorial-next" class="primary" type="button" aria-describedby="tutorial-hint">下一步</button>
+          <button id="tutorial-replay" type="button" hidden>再练一次</button>
+          <button id="skip-tutorial" type="button">跳过教程</button>
+        </div>
+      </section>
+      <div id="effect-lines" class="effect-lines" aria-hidden="true"></div><div id="delta-layer" class="delta-layer" aria-hidden="true"></div><div id="target-projections" class="target-projections" aria-hidden="true"></div>
+    </section>
+  </main>
+  </div>
+  <div id="card-preview" class="card-preview" aria-hidden="true" hidden></div>
+  <div id="spotlight" class="spotlight" hidden>
+    <div class="spotlight-stage">
+      <div id="spotlight-card" class="spotlight-card"></div>
+      <div id="spotlight-actions" class="spotlight-actions"></div>
+    </div>
+  </div>
+  <dialog id="dialog" aria-labelledby="dialog-title"><div class="dialog-inner"><header><h2 id="dialog-title"></h2><button type="button" id="close-dialog" aria-label="关闭">关闭</button></header><div id="dialog-content"></div></div></dialog>
+  </div>
+</body>
+</html>
