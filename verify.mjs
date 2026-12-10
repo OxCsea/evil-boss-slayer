@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {runInNewContext} from 'node:vm';
+import {webcrypto} from 'node:crypto';
 
 const readDist=(path)=>readFile(new URL('dist/'+path,import.meta.url),'utf8');
 const [html,script,styles]=await Promise.all([
@@ -27,6 +28,277 @@ for (const [prefix,expected] of Object.entries({B:{压:[6,13],反:[4,9],摸:[6,1
 }
 assert.doesNotMatch(html,/<(?:script|link|img)\b[^>]*(?:src|href)=["']https?:/i);
 assert.doesNotMatch([html,script,styles].join('\n'),/\bSAN\b|权威|委派好项目|明升暗降/);
+assert.match(html,/value="rapid"[^>]*>飞快 \(16x\)/);
+assert.doesNotMatch(html,/直接看结果/);
+
+// Toy APIs are normally available only on the hosted game page.
+{
+  const modules = await Promise.all(['toy.js','progress.js'].map((name) =>
+    readFile(new URL('src/'+name,import.meta.url),'utf8')));
+  const cloud = {};
+  const scores = new Map([[1,80]]);
+  const otherPlayers = new Map();
+  const submissions = [];
+  let loseSaveResponse = false;
+  let rejectBoard;
+  let nextRankError;
+  let personalRankReads = 0;
+  let nextListError;
+  let promotionListReads = 0;
+  const toy = {
+    getRankList:async ({board,limit}) => {
+      assert.equal(limit,[1,2,5].includes(board) ? 100 : 1);
+      if (board===1) {
+        promotionListReads++;
+        if (nextListError) {
+          const error = nextListError;
+          nextListError = undefined;
+          throw error;
+        }
+      }
+      const score = Math.max(scores.get(board) ?? 0,otherPlayers.get(board) ?? 0);
+      return score ? [{ rank:1, score }] : [];
+    },
+    getMyRank:async ({board}) => {
+      if (board===1) {
+        personalRankReads++;
+        if (nextRankError) {
+          const error = nextRankError;
+          nextRankError = undefined;
+          throw error;
+        }
+      }
+      return { ranked:scores.has(board), rank:237, score:scores.get(board) ?? 0 };
+    },
+    submitScore:async ({board,score}) => {
+      if (board === rejectBoard) throw Error('submission temporarily unavailable');
+      submissions.push([board,score]);
+      scores.set(board,Math.max(scores.get(board) ?? 0,score));
+      return { score:scores.get(board) };
+    },
+    getCloudStorage:async () => ({ ...cloud }),
+    setCloudStorage:async (items) => {
+      Object.assign(cloud,items);
+      if (loseSaveResponse) {
+        loseSaveResponse = false;
+        throw Error('response lost after write');
+      }
+    },
+  };
+
+  function device(saved = new Map(),legacyWins = 0) {
+    const context = {
+      crypto:webcrypto, navigator:{}, window:{}, setTimeout, clearTimeout,
+      location:{ protocol:'https:', hostname:'www.bilibilitoy.com' },
+      localStorage:{ getItem:(key)=>saved.get(key), setItem:(key,value)=>saved.set(key,value) },
+      document:{ createElement:()=>({ addEventListener:(name,fn)=>{ if (name==='load') context.loaded = fn; } }),
+        head:{ append:()=>{ context.window.toy = toy; context.loaded(); } } },
+    };
+    const { OfficeToy, OfficeProgress } = runInNewContext(modules.join('\n')+'\n({OfficeToy,OfficeProgress})',context);
+    const api = OfficeToy.createRankClient(OfficeToy.loadSdk({ bilibiliPage:false,phoneLayout:false }));
+    return { api, progress:OfficeProgress.create(api,legacyWins), saved, OfficeToy };
+  }
+
+  const desktop = device();
+  const phone = device();
+  nextRankError = { type:'unsupported', message:'toy id not available on host' };
+  const mine = await desktop.api.read('getMyRank');
+  assert.equal(personalRankReads,2,'personal rank retries after the Toy host becomes ready');
+  assert.equal(mine.rank,237);
+  nextRankError = { type:'not_logged_in' };
+  await assert.rejects(phone.api.read('getMyRank'),(error)=>error.type==='not_logged_in');
+  assert.equal(personalRankReads,3,'logged-out queries do not loop');
+  nextListError = { type:'http_error' };
+  assert.equal((await desktop.api.read('getRankList')).length,1);
+  assert.equal(promotionListReads,2,'the original leaderboard retries a transient read failure');
+  const reopened = device(desktop.saved);
+  assert.equal(reopened.api.cachedList(1)[0].score,80,'a new page can restore the original leaderboard before any network read');
+  nextListError = { type:'unsupported' };
+  await assert.rejects(reopened.api.read('getRankList'),(error)=>error.type==='unsupported');
+  assert.equal(reopened.api.cachedList(1)[0].score,80,'failed reads retain the last successful public list');
+  assert.equal(desktop.api.counterTotal('players'),317);
+  assert.equal(desktop.api.counterTotal('wins'),12);
+  assert.equal(await desktop.api.readCounter('players'),317);
+  assert.equal(await desktop.api.readCounter('wins'),12);
+  await Promise.all([desktop.api.countPlayer(),desktop.api.countPlayer()]);
+  await phone.api.countPlayer();
+  assert.deepEqual(submissions,[[3,1]]);
+  assert.equal(await desktop.api.readCounter('players'),318);
+  await desktop.api.countWin();
+  assert.deepEqual(submissions,[[3,1],[4,1]]);
+  assert.equal(await desktop.api.readCounter('wins'),12);
+  otherPlayers.set(4,5);
+  await desktop.api.countWin();
+  assert.equal(scores.get(4),6);
+  assert.equal(await desktop.api.readCounter('wins'),12);
+  await desktop.api.countWin();
+  assert.equal(scores.get(4),7);
+  assert.equal(await desktop.api.readCounter('wins'),13);
+  assert.equal(await phone.api.readCounter('wins'),13);
+  otherPlayers.set(3,200);
+  otherPlayers.set(4,100);
+  assert.equal(await phone.api.readCounter('players'),517);
+  await Promise.all([desktop.api.countWin(),desktop.api.countWin()]);
+  assert.deepEqual(submissions,[[3,1],[4,1],[4,6],[4,7],[4,101],[4,102]]);
+  assert.equal(await desktop.api.readCounter('wins'),108);
+
+  const { rankBoards, decodeRankScore, promotionEntries, struggleEntries } = desktop.OfficeToy;
+  const inBothBoards = { rank:2, nickname:'摸鱼队长', avatar:'https://i0.hdslb.com/example.webp', score:80 };
+  const historical = { rank:1, nickname:'会议终结者', avatar:'https://i0.hdslb.com/legacy.webp', score:100 };
+  await desktop.api.submitRankStats({games:100,wins:80,complete:true},80);
+  const startingFight = scores.get(rankBoards.struggle);
+  const startingPromotionRate = scores.get(rankBoards.promotionRates);
+  assert.equal(decodeRankScore(startingFight).count,100);
+  assert.equal(decodeRankScore(startingFight).rate,800);
+  await desktop.api.submitRankStats({games:101,wins:80,complete:true},80);
+  assert.ok(scores.get(rankBoards.struggle) > startingFight);
+  assert.ok(scores.get(rankBoards.promotionRates) > startingPromotionRate);
+  const fight = decodeRankScore((await desktop.api.read('getRankList',false,rankBoards.struggle))[0].score);
+  assert.equal(fight.count,101);
+  assert.equal(fight.rate,792,'a loss decreases current win rate in the fight standings');
+  const rateRow = { ...inBothBoards, score:(await desktop.api.read('getRankList',false,rankBoards.promotionRates))[0].score };
+  const displayed = promotionEntries([historical,inBothBoards],[rateRow]);
+  assert.equal(displayed[0],historical,'legacy rows remain visible without an invented win rate');
+  assert.equal(displayed[1].rank,2);
+  assert.equal(displayed[1].score,80);
+  assert.equal(displayed[1].rate,792,'a loss decreases win rate without replacing the original victory score');
+  assert.equal(scores.get(rankBoards.promotion),80);
+  assert.equal(promotionEntries([inBothBoards],[rateRow,{ ...rateRow }])[0].rate,undefined,'ambiguous public profiles stay unmatched');
+  const legacyRateRow = { ...inBothBoards, score:80*1001+208 };
+  assert.equal(promotionEntries([{ ...inBothBoards, score:81 }],[legacyRateRow])[0].rate,undefined,'outdated legacy victory totals stay unmatched');
+
+  const playerWithHistory = { ...inBothBoards, rank:1, score:6 };
+  const legacyPlayer = { ...historical, rank:2, score:4 };
+  const promotions = promotionEntries([playerWithHistory,legacyPlayer],[{ ...playerWithHistory, score:6*1001+500 }]);
+  const nativeFight = { ...playerWithHistory, rank:1, score:2*1001+500 };
+  const withHistory = struggleEntries([nativeFight],promotions);
+  assert.equal(withHistory.length,2,'history does not duplicate a player already on the fight board');
+  assert.deepEqual(Array.from(withHistory,({count})=>count),[12,4]);
+  assert.equal(withHistory[0].rank,1);
+  assert.equal(withHistory[0].promotion, promotions[0]);
+  assert.equal(withHistory[0].native,nativeFight);
+  assert.equal(withHistory[0].rate,500);
+  assert.equal(withHistory[1].rate,undefined);
+  assert.deepEqual(Array.from(struggleEntries([],promotions),({count})=>count),[12,4],'the old victory board can populate an empty fight board');
+  assert.equal(struggleEntries([nativeFight],[playerWithHistory])[0].count,12,'the fight board rate can fill in for missing victory board details');
+  const moreFights = struggleEntries([{ ...nativeFight,score:14*1001+500 }],promotions);
+  assert.equal(moreFights[0].count,14,'historical estimates never reduce a recorded fight count');
+  assert.equal(moreFights[0].estimated,false);
+  assert.equal(struggleEntries([],[{ ...playerWithHistory, rate:0 }])[0].count,6,'a zero win rate cannot be divided');
+
+  assert.equal((await desktop.api.read('getMyRank',false,rankBoards.struggle)).rank,237);
+  rejectBoard = rankBoards.promotionRates;
+  const beforeFailure = scores.get(rejectBoard);
+  await desktop.api.submitRankStats({games:102,wins:81,complete:true},81);
+  assert.equal(scores.get(rejectBoard),beforeFailure);
+  rejectBoard = undefined;
+  await desktop.api.submitRankStats({games:102,wins:81,complete:true},81);
+  const retried = { ...inBothBoards, score:scores.get(rankBoards.promotionRates) };
+  assert.equal(promotionEntries([{ ...inBothBoards, score:81 }],[retried])[0].games,102,'additional stats retry independently');
+
+  await desktop.progress.sync(80);
+  await phone.progress.sync(80);
+  await Promise.all([desktop.progress.record(true),phone.progress.record(true),phone.progress.record(false)]);
+  await Promise.all([desktop.progress.sync(80),phone.progress.sync(80)]);
+  const reloaded = device(desktop.saved);
+  assert.equal((await reloaded.progress.sync(81)).wins,82);
+  assert.equal((await reloaded.progress.sync(82)).games,83);
+  await reloaded.progress.record(true);
+  loseSaveResponse = true;
+  await assert.rejects(reloaded.progress.sync(82),/response lost/);
+  assert.equal((await device(desktop.saved).progress.sync(82)).wins,83);
+  assert.equal((await phone.progress.sync(83)).games,84);
+
+  for (const key of Object.keys(cloud)) delete cloud[key];
+  const first = device(new Map(),5);
+  await first.progress.record(true);
+  const firstReload = device(first.saved);
+  assert.equal((await firstReload.progress.sync()).wins,6,'locally queued play and old browser wins survive a reload before publishing');
+  assert.equal((await firstReload.progress.sync(0)).wins,6);
+  assert.equal((await device(first.saved).progress.sync(6)).wins,6,'legacy total is imported once');
+
+  for (const key of Object.keys(cloud)) delete cloud[key];
+  const oldDesktop = device(new Map(),5);
+  const oldPhone = device(new Map(),3);
+  assert.equal((await oldDesktop.progress.sync(5)).wins,5);
+  assert.equal((await oldPhone.progress.sync()).wins,5,'a smaller device total cannot replace the history');
+  await Promise.all([oldDesktop.progress.record(true),oldPhone.progress.record(true)]);
+  await Promise.all([oldDesktop.progress.sync(5),oldPhone.progress.sync(5)]);
+  const merged = await device().progress.sync();
+  assert.equal(merged.wins,7,'new wins on separate devices are added exactly once');
+  assert.equal(merged.games,7,'legacy victories count as completed games');
+  assert.equal(desktop.OfficeToy.winRate(merged),undefined,'missing legacy losses are not treated as a confirmed rate');
+
+  for (const key of Object.keys(cloud)) delete cloud[key];
+  assert.equal((await device(oldDesktop.saved).progress.sync()).wins,0,'the old browser total is claimed for one Toy account only');
+  const published = device();
+  await published.progress.sync(0);
+  await published.progress.record(true);
+  await published.progress.sync(0);
+  assert.equal((await published.progress.sync(5)).wins,5,'the ranking can recover a higher total than the current cloud snapshot');
+  assert.equal((await device().progress.sync()).wins,5,'a temporarily unreadable ranking does not reset the recovered total');
+  await published.progress.record(true);
+  assert.equal((await published.progress.sync(5)).wins,6,'a new win increments the recovered account total');
+
+  for (const key of Object.keys(cloud)) delete cloud[key];
+  const author = device();
+  const laterDevice = device();
+  await author.progress.sync(5);
+  await author.progress.record(true);
+  await author.progress.record(false);
+  await author.progress.sync(5);
+  const row = { rank:2, score:6, nickname:'傲娇小洋葱', avatar:'author' };
+  const rank = {ranked:true,rank:row.rank,score:row.score};
+  const confirm = (progress)=>author.OfficeToy.recoverLegacyLosses(rank,async()=>[row],progress);
+  assert.equal(await author.OfficeToy.recoverLegacyLosses({...rank,rank:3},async()=>[row],{baseWins:5,wins:1,games:2}),undefined);
+  const before = await author.progress.sync(6,confirm);
+  assert.deepEqual({...before},{wins:6,games:12,complete:true});
+  await laterDevice.progress.sync(6);
+  await laterDevice.progress.record(true);
+  const after = await laterDevice.progress.sync(6);
+  assert.deepEqual({...after},{wins:7,games:13,complete:true});
+  assert.equal(author.OfficeToy.winRate(after),538);
+  scores.set(rankBoards.promotion,7);
+  scores.set(rankBoards.struggle,3*1001+667);
+  scores.set(rankBoards.promotionRates,7*1001+333);
+  const victory = {...row,score:7};
+  const oldDetails = {...victory,score:scores.get(rankBoards.promotionRates)};
+  const oldFight = {...victory,score:scores.get(rankBoards.struggle)};
+  for (const [rates,fights] of [[[oldDetails],[oldFight]],[[oldDetails],[]],[[],[oldFight]]]) {
+    const beforeSync = promotionEntries([victory],rates,fights);
+    const cachedFight = struggleEntries(fights,beforeSync)[0];
+    assert.equal(cachedFight.count,13,'the stale public row is corrected before account sync');
+    assert.equal(cachedFight.rate,538,'the old tracked-only 66.7% is replaced by the lifetime rate');
+  }
+  const unknownFight = struggleEntries([],promotionEntries([victory],[]))[0];
+  assert.equal(unknownFight.count,13,'the known prior total and one more win set a lower bound');
+  assert.equal(unknownFight.rate,undefined,'a bare win count cannot confirm losses since the checkpoint');
+  const laterFight = {...victory,score:14*1001+500};
+  const afterDifferentDevice = promotionEntries([victory],[oldDetails],[laterFight]);
+  assert.equal(afterDifferentDevice[0].games,14,'a later corrected fight count takes priority over legacy details');
+  assert.equal(afterDifferentDevice[0].rate,500);
+  await device().api.submitRankStats(after,7);
+  const corrected = promotionEntries([victory],[{...victory,score:scores.get(rankBoards.promotionRates)}]);
+  assert.equal(corrected[0].rate,538);
+  const correctedFight = struggleEntries([{...victory,score:scores.get(rankBoards.struggle)}],corrected)[0];
+  assert.equal(correctedFight.count,13,'the corrected fight board grows by one game');
+  assert.equal(correctedFight.rate,538);
+  assert.equal((await device().progress.sync(7)).games,13,'a reload does not import historical losses twice');
+
+  for (const key of Object.keys(cloud)) delete cloud[key];
+  const alreadyWon = device();
+  await alreadyWon.progress.sync(5);
+  await alreadyWon.progress.record(true);
+  await alreadyWon.progress.record(false);
+  await alreadyWon.progress.record(true);
+  await alreadyWon.progress.sync(5);
+  const fixOldVersion = (progress)=>author.OfficeToy.recoverLegacyLosses({...rank,score:7},async()=>[victory],progress);
+  assert.deepEqual({...await device().progress.sync(7,fixOldVersion)},{wins:7,games:13,complete:true});
+  await alreadyWon.progress.record(false);
+  const next = await alreadyWon.progress.sync(7);
+  assert.deepEqual({...next},{wins:7,games:14,complete:true});
+  assert.equal(author.OfficeToy.winRate(next),500,'a subsequent loss adds one game without a victory');
+}
 
 function zones(s) {
   const cards=[];

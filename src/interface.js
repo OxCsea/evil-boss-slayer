@@ -8,14 +8,19 @@
   const quotaNames = { main:'主要行动', heavy:'极限施压', pressure:'主动施压', work:'主动干活' };
   const outcomes = { win:'领导的心气已归零，你赢了。', loss:'你的心气已归零，你离开了这份工作。', promotion:'你离职后，笑面虎踩着你上位。', mutual:'你与领导同时出局，本局无人获胜。', draw:'20 轮已结束，双方未分出胜负。' };
   const statsKey = 'office-boss-match-stats-v1';
-  const { publishedGameUrl, authorMid, rankLimit, rankIsThrottled } = OfficeToy;
+  const {
+    publishedGameUrl, authorMid, rankBoards, rankLimit, maxScore, rankIsThrottled,
+    winRate, decodeRankScore, promotionEntries, inferredStruggleCount, struggleEntries,
+  } = OfficeToy;
+  const creatorName = document.querySelector('meta[name="author"]')?.content;
   const numberFormat = new Intl.NumberFormat('zh-CN');
+  const rateFormat = new Intl.NumberFormat('zh-CN',{ style:'percent', minimumFractionDigits:1, maximumFractionDigits:1 });
   const nextButton = ui('story-next');
   const nextButtonHome = nextButton.parentElement;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   const phoneTouch = window.matchMedia('(max-width: 600px) and (pointer: coarse)');
   const browserPhone = navigator.userAgentData?.mobile || /iPhone|iPod|Android.*Mobile/i.test(navigator.userAgent);
-  const bilibiliPage = /(^|\.)bilibili\.com$/i.test(location.hostname)
+  const bilibiliPage = OfficeToy.isToyHost(location.hostname)
     || /biliapp|bilidroid/i.test(navigator.userAgent) || Boolean(window.__TOY_META__);
   const root = document.documentElement;
   const stage = ui('game-stage');
@@ -51,6 +56,12 @@
   let localStats = readLocalStats() ?? { games:0, wins:0 };
   let matchResult;
   let rankSharing = 'ask';
+  let accountStats;
+  let publishedWins;
+  let accountRefresh;
+  let rankReadError;
+  let startedFormalMatch = false;
+  let accountSync = Promise.resolve();
 
   function shortName(code) {
     return cardName(code).split(/[·（]/)[0].trim();
@@ -268,6 +279,7 @@
       ruleItem('p','怎么赢','让领导的心气归零，自己仍在职，就赢了。每轮按「领导 → 你 → 同事」行动。'),
       steps,
       actions,
+      ...(creatorName ? [node('p',`开发者 · ${creatorName}`,'creator-credit')] : []),
     ]);
     ui('dialog').scrollTop = 0;
   }
@@ -337,76 +349,355 @@
   }
 
   function recordMatch(outcome) {
+    const won = outcome === 'win';
     const saved = readLocalStats();
     if (saved && saved.games >= localStats.games) localStats = saved;
-    localStats = { games:localStats.games+1, wins:localStats.wins+Number(outcome==='win') };
+    localStats = { games:localStats.games+1, wins:localStats.wins+Number(won) };
     try {
       localStorage.setItem(statsKey,JSON.stringify(localStats));
     } catch {
       // Keep this session's record in memory.
     }
-    return { stats:localStats };
+    accountProgress.record(won).catch(()=>{});
+    return { stats:localStats, won };
   }
 
-  async function fetchRankings(refresh = false) {
-    const entries = await toyRanks.read('getRankList',refresh);
-    if (toyRanks.cachedList() === entries) {
-      const first = entries[0];
-      ui('opening-leader-count').textContent = first ? `${numberFormat.format(first.score)} 次` : '暂无成绩';
-      ui('opening-leader').hidden = false;
+  function accountWins() {
+    if (publishedWins !== undefined || accountStats) {
+      return Math.max(publishedWins ?? 0,accountStats?.wins ?? 0);
     }
-    return entries;
   }
 
-  function refreshOpeningStats() {
-    ui('opening-wins').textContent = numberFormat.format(localStats.wins);
-    fetchRankings().catch(()=>{}); // Keep any previously loaded record during an outage.
+  function renderOpeningWins() {
+    const wins = accountWins();
+    const label = ui('opening-account-refresh');
+    ui('opening-wins').textContent = wins === undefined ? '*' : numberFormat.format(wins);
+    if (wins === undefined) {
+      if (accountRefresh) label.title = '正在同步 B 站账号胜场。';
+      else if (rankReadError?.type === 'not_logged_in') label.title = '游戏暂未获得 B 站登录状态，点击重试。';
+      else label.title = '点击重试同步 B 站账号胜场。';
+    } else if (!accountStats) {
+      label.title = '显示 B 站榜上已收录的账号胜场，云存档暂未同步。';
+    } else if (rankReadError && publishedWins === undefined) {
+      label.title = '显示已同步的胜场，B 站历史榜单暂未读到。';
+    } else label.title = '点击刷新 B 站账号胜场。';
+  }
+
+  function rememberPublishedWins(score) {
+    publishedWins = score === undefined ? undefined : Math.max(publishedWins ?? 0,score);
+    renderOpeningWins();
+  }
+
+  function readPersonalRank(refresh = false) {
+    return toyRanks.read('getMyRank',refresh).then((rank)=>{
+      rankReadError = undefined;
+      rememberPublishedWins(rank.ranked ? rank.score : undefined);
+      return rank;
+    }).catch((error)=>{
+      rankReadError = error;
+      if (error?.type === 'not_logged_in') {
+        accountStats = undefined;
+        rankSharing = 'ask';
+        rememberPublishedWins(undefined);
+      } else renderOpeningWins();
+      throw error;
+    });
+  }
+
+  function renderGlobalCount(kind, count) {
+    ui(`opening-global-${kind}-count`).textContent = numberFormat.format(count);
+    ui(`opening-global-${kind}`).hidden = false;
+  }
+
+  function refreshGlobalCounts() {
+    for (const kind of ['players','wins']) {
+      renderGlobalCount(kind,toyRanks.counterTotal(kind));
+      toyRanks.readCounter(kind).then((count)=>renderGlobalCount(kind,count)).catch(()=>{});
+    }
+  }
+
+  function syncAccount(publishedScore) {
+    const request = accountSync.then(async ()=>{
+      const latest = publishedScore === undefined ? undefined : await readPersonalRank().catch(()=>undefined);
+      if (latest?.ranked) publishedScore = Math.max(publishedScore,latest.score);
+      const recoverHistory = latest?.ranked
+        ? (progress)=>OfficeToy.recoverLegacyLosses(latest,()=>toyRanks.read('getRankList',true),progress)
+        : undefined;
+      const stats = await accountProgress.sync(publishedScore,recoverHistory);
+      accountStats = stats;
+      renderOpeningWins();
+      if (publishedScore === undefined) return;
+      if (Math.min(stats.wins,maxScore) > publishedScore) {
+        const { score } = await toyRanks.submit(stats.wins);
+        rememberPublishedWins(score);
+        publishedScore = score;
+      }
+      const [rank] = await Promise.all([readPersonalRank(),toyRanks.submitRankStats(stats,publishedScore)]);
+      return rank;
+    });
+    accountSync = request.catch(()=>{});
+    return request;
+  }
+
+  function refreshAccount() {
+    if (accountRefresh) return accountRefresh;
+    accountRefresh = readPersonalRank(true).catch(()=>undefined).then((rank)=>{
+      if (!rank?.ranked) return syncAccount();
+      rankSharing = 'public';
+      updateGlobalCounters();
+      return syncAccount(rank.score);
+    }).catch(()=>{}).finally(()=>{
+      accountRefresh = undefined;
+      renderOpeningWins();
+    });
+    renderOpeningWins();
+    return accountRefresh;
+  }
+
+  function updateGlobalCounters(result) {
+    if (startedFormalMatch) {
+      toyRanks.countPlayer().then(()=>renderGlobalCount('players',toyRanks.counterTotal('players'))).catch(()=>{});
+    }
+    if (result?.won && !result.countedGlobally) {
+      result.countedGlobally = true;
+      toyRanks.countWin().then(()=>renderGlobalCount('wins',toyRanks.counterTotal('wins'))).catch(()=>{});
+    }
   }
 
   function openRankings(back) {
-    const message = node('p','正在读取 B 站排行榜…','rank-note');
+    const boards = [
+      { id:'promotion', board:rankBoards.promotion, name:'上位榜', metric:'气走领导' },
+      { id:'struggle', board:rankBoards.struggle, name:'斗争榜', metric:'职场反抗' },
+    ];
+    const panel = node('section',undefined,'leaderboard');
+    const tabs = node('div',undefined,'leaderboard-tabs');
+    tabs.setAttribute('role','tablist');
+    tabs.setAttribute('aria-label','榜单');
+    const tabButtons = boards.map((config,index)=>{
+      const tab = button(config.name,()=>select(index));
+      tab.id = `leaderboard-tab-${config.id}`;
+      tab.setAttribute('role','tab');
+      tab.setAttribute('aria-controls','leaderboard-table-panel');
+      tabs.append(tab);
+      return tab;
+    });
+    const tablePanel = node('section');
+    tablePanel.id = 'leaderboard-table-panel';
+    tablePanel.setAttribute('role','tabpanel');
+    const scroller = node('div',undefined,'leaderboard-scroll');
+    scroller.tabIndex = 0;
+    scroller.setAttribute('role','region');
+    scroller.setAttribute('aria-label','前 100 名');
+    const table = node('table',undefined,'leaderboard-table');
+    const headers = node('tr');
+    const metric = node('span');
+    for (const label of ['名次','玩家']) {
+      const cell = node('th',label);
+      cell.scope = 'col';
+      headers.append(cell);
+    }
+    const metricHeader = node('th');
+    metricHeader.scope = 'col';
+    metricHeader.append(metric,node('span','（胜率）','leaderboard-rate'));
+    headers.append(metricHeader);
+    const heading = node('thead');
+    heading.append(headers);
+    const rows = node('tbody');
+    table.append(heading,rows);
+    scroller.append(table);
+    tablePanel.append(scroller);
+
+    const personal = node('section',undefined,'leaderboard-personal');
+    personal.setAttribute('aria-label','我的战绩');
+    personal.setAttribute('aria-live','polite');
+    const myPlace = node('strong');
+    const myRank = node('span',undefined,'leaderboard-my-rank');
+    myRank.append(node('span','我的排名 '),myPlace);
+    const rate = node('strong');
+    const myWinRate = node('span',undefined,'leaderboard-my-rate');
+    myWinRate.append(node('span','胜率 '),rate);
+    const rateDetail = node('span');
+    personal.append(myRank,rateDetail,myWinRate);
+
+    const message = node('p',undefined,'leaderboard-message');
     message.setAttribute('role','status');
-    const list = node('ol',undefined,'rank-list');
-    const mine = node('p',undefined,'rank-note');
-    mine.hidden = true;
-    const actions = node('div',undefined,'result-actions');
+    const actions = node('div',undefined,'leaderboard-actions');
     const refreshButton = button('刷新榜单',()=>load(true));
     actions.append(refreshButton);
     if (back) actions.append(button('返回结算',back));
-    modal('击败领导 · 全站总榜',[message,list,mine,actions]);
+    const footer = node('footer',undefined,'leaderboard-footer');
+    footer.append(message,actions);
+    panel.append(tabs,tablePanel,personal,footer);
+    modal('职场牛马杀 · 全站总榜',[panel]);
     ui('dialog').scrollTop = 0;
-    load(false);
+    let selected = 0;
+    let loadId = 0;
+    const personalRanks = new Map();
+    const personalRankErrors = new Map();
+    const rateText = (value)=>value === undefined ? '—' : rateFormat.format(value/1000);
+    select(0);
 
-    function showEntries(entries) {
-      list.replaceChildren(...entries.map(({ rank, nickname, score })=>{
-        const row = node('li');
-        row.append(node('b',String(rank)),node('span',nickname || 'B站玩家'),node('strong',`气走领导 ${numberFormat.format(score)} 次`));
+    tabs.addEventListener('keydown',(event)=>{
+      const next = {
+        ArrowLeft:(selected+boards.length-1)%boards.length,
+        ArrowRight:(selected+1)%boards.length,
+        Home:0, End:boards.length-1,
+      }[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      select(next);
+      tabButtons[next].focus();
+    });
+
+    function select(index) {
+      selected = index;
+      for (const [i,tab] of tabButtons.entries()) {
+        tab.setAttribute('aria-selected',String(i===index));
+        tab.tabIndex = i===index ? 0 : -1;
+      }
+      tablePanel.setAttribute('aria-labelledby',tabButtons[index].id);
+      metric.textContent = boards[index].metric;
+      scroller.scrollTop = 0;
+      load(false);
+    }
+
+    function showPersonal(config, standings, loading = false) {
+      const entry = personalRanks.get(config.board);
+      const struggle = config.board === rankBoards.struggle;
+      const stats = accountStats;
+      const promotion = personalRanks.get(rankBoards.promotion);
+      const fightRank = personalRanks.get(rankBoards.struggle);
+      const native = fightRank?.ranked ? decodeRankScore(fightRank.score) : undefined;
+      const sameRank = (source, rank)=>rank?.ranked && source?.rank === rank.rank && source.score === rank.score;
+      const listed = struggle
+        ? standings.find((row)=>sameRank(row.native,fightRank)) ?? standings.find((row)=>sameRank(row.promotion,promotion))
+        : standings.find((row)=>sameRank(row,promotion));
+      const wins = promotion?.ranked ? Math.max(promotion.score,accountWins() ?? 0) : accountWins();
+      const published = struggle ? listed?.promotion : listed;
+      const synced = stats && stats.wins === wins && (!published?.complete || stats.complete && stats.games >= published.games)
+        ? stats : undefined;
+      const currentRate = synced ? winRate(synced)
+        : published?.games !== undefined ? published.rate : listed?.rate ?? native?.rate;
+      const recorded = native?.count ?? 0;
+      const total = synced?.games ?? published?.games;
+      const count = total ?? (wins === undefined ? recorded
+        : Math.max(recorded,struggle ? listed?.count ?? 0 : 0,inferredStruggleCount(wins,currentRate)));
+      let place = entry?.ranked ? `第 ${numberFormat.format(entry.rank)} 名` : undefined;
+      if (struggle) {
+        if (listed) place = `第 ${numberFormat.format(listed.rank)} 名`;
+        else if (place) place = `B 站${place}`;
+        else if (promotion?.ranked && !loading) place = '暂无名次';
+      }
+      const loginRequired = personalRankErrors.get(config.board)?.type === 'not_logged_in';
+      myPlace.textContent = place ?? (loading ? '读取中…' : loginRequired ? '请登录 B 站' : entry ? '尚未上榜' : '暂不可用');
+      rate.textContent = currentRate === undefined ? '待同步' : rateText(currentRate);
+      if (wins === undefined) {
+        rateDetail.textContent = recorded ? `已记录 ${numberFormat.format(recorded)} 次反抗` : '账号战绩待同步';
+      } else {
+        const fights = numberFormat.format(count);
+        const complete = synced?.complete ?? published?.complete;
+        const fightsText = complete ? `${fights} 次反抗`
+          : total === undefined && currentRate > 0 ? `${fights} 次反抗（估算）` : `至少 ${fights} 次反抗`;
+        rateDetail.textContent = `${numberFormat.format(wins)} 胜 / ${fightsText}`;
+      }
+    }
+
+    function showEntries(standings, emptyNotice) {
+      if (!standings.length) {
+        const row = node('tr',undefined,'leaderboard-empty');
+        const notice = node('td',emptyNotice);
+        notice.colSpan = 3;
+        notice.setAttribute('role','status');
+        row.append(notice);
+        rows.replaceChildren(row);
+        return;
+      }
+      rows.replaceChildren(...standings.slice(0,rankLimit).map((entry)=>{
+        const { rank, nickname, rate } = entry;
+        const tier = ['leaderboard-gold','leaderboard-silver','leaderboard-bronze'][rank-1];
+        const row = node('tr',undefined,tier);
+        const place = node('td');
+        place.append(node('span',numberFormat.format(rank),tier ? 'leaderboard-medal' : undefined));
+        const player = node('th',nickname || 'B站玩家');
+        player.scope = 'row';
+        if (nickname) player.title = nickname;
+        const score = node('td');
+        const percent = node('span',`（${rateText(rate)}）`,'leaderboard-rate');
+        if (rate === undefined) percent.setAttribute('aria-label','胜率暂无数据');
+        const total = node('span',`${numberFormat.format(entry.count ?? entry.score)} 次`);
+        if (entry.estimated) total.title = '按上位榜历史成绩折算';
+        score.append(total,percent);
+        row.append(place,player,score);
         return row;
       }));
     }
 
     async function load(refresh) {
-      refreshButton.disabled = true;
-      message.textContent = '正在读取 B 站排行榜…';
-      toyRanks.read('getMyRank',refresh).then((rank)=>{
-        mine.textContent = rank.ranked
-          ? `你的 B 站排名第 ${numberFormat.format(rank.rank)} 名 · 气走领导 ${numberFormat.format(rank.score)} 次`
-          : '你还没有提交过胜场。';
-        mine.hidden = false;
-      }).catch(()=>{ mine.hidden = true; });
-      try {
-        const entries = await fetchRankings(refresh);
-        showEntries(entries);
-        message.textContent = entries.length ? `按玩家公开提交的胜场排序 · 前 ${rankLimit} 名` : '还没有玩家提交胜场。';
-        refreshButton.disabled = false;
-      } catch (error) {
-        const previous = toyRanks.cachedList();
-        if (previous?.length) showEntries(previous);
-        const hint = rankIsThrottled(error) ? '请求较多，请稍后刷新。'
-          : error?.type==='unsupported' ? '在 B 站打开游戏可查看全站排行榜。' : '排行榜暂时无法读取，请稍后刷新。';
-        message.textContent = previous?.length ? `当前显示上次榜单。${hint}` : hint;
-        refreshButton.disabled = error?.type==='unsupported';
+      const id = ++loadId;
+      const config = boards[selected];
+      const board = config.board;
+      const isCurrent = ()=>id === loadId && panel.isConnected && ui('dialog').open;
+      const struggle = board === rankBoards.struggle;
+      const mainBoards = struggle ? [rankBoards.promotion,rankBoards.struggle] : [rankBoards.promotion];
+      const ownBoards = [rankBoards.promotion,rankBoards.struggle];
+      const sources = new Map([rankBoards.promotion,rankBoards.struggle,rankBoards.promotionRates]
+        .map((key)=>[key,toyRanks.cachedList(key) ?? []]));
+      let standings = [];
+      let loadingOwnRanks = ownBoards.length;
+      let emptyNotice = '正在读取 B 站排行榜…';
+
+      function render() {
+        if (!isCurrent()) return;
+        const promotion = promotionEntries(sources.get(rankBoards.promotion),sources.get(rankBoards.promotionRates),
+          sources.get(rankBoards.struggle));
+        standings = struggle ? struggleEntries(sources.get(rankBoards.struggle),promotion) : promotion;
+        showEntries(standings,emptyNotice);
+        showPersonal(config,standings,loadingOwnRanks>0);
       }
+
+      async function loadList(key) {
+        sources.set(key,await toyRanks.read('getRankList',refresh,key));
+        render();
+      }
+
+      render();
+      refreshButton.disabled = true;
+      message.textContent = standings.length ? '正在刷新榜单…' : '';
+      const outcomes = await Promise.allSettled(mainBoards.map(loadList));
+      if (!isCurrent()) return;
+      const failed = outcomes.find(({status})=>status==='rejected');
+      if (failed && (!standings.length || outcomes.every(({status})=>status==='rejected'))) {
+        const error = failed.reason;
+        const hint = rankIsThrottled(error) ? '请求较多，请稍后刷新。'
+          : error?.type==='unsupported' ? '在 B 站打开游戏可查看全站排行榜。' : '暂时无法读取榜单，请稍后刷新。';
+        emptyNotice = hint;
+        message.textContent = standings.length ? `当前显示上次榜单。${hint}` : '';
+      } else {
+        emptyNotice = '还没有玩家提交成绩。';
+        message.textContent = standings.length ? (failed ? '已显示可用榜单。' : `前 ${rankLimit} 名`) : '';
+      }
+      render();
+      refreshButton.disabled = false;
+      for (const key of ownBoards) {
+        const ownRank = key === rankBoards.promotion ? readPersonalRank(refresh) : toyRanks.read('getMyRank',refresh,key);
+        ownRank.then((rank)=>{
+          if (isCurrent()) {
+            personalRanks.set(key,rank);
+            personalRankErrors.delete(key);
+          }
+        }).catch((error)=>{
+          if (isCurrent()) personalRankErrors.set(key,error);
+        }).finally(()=>{
+          loadingOwnRanks--;
+          if (isCurrent()) showPersonal(config,standings,loadingOwnRanks>0);
+        });
+      }
+      const sync = refresh ? refreshAccount() : accountRefresh ?? accountSync;
+      sync.then(()=>{
+        if (!isCurrent()) return;
+        render();
+        if (sources.get(rankBoards.promotion).length) loadList(rankBoards.promotionRates).catch(()=>{});
+      });
     }
   }
 
@@ -448,7 +739,9 @@
     });
 
     const links = node('div');
-    links.append(node('p','扫码让朋友开一局','rank-note'),profileLink,status);
+    links.append(node('p','扫码让朋友开一局','rank-note'));
+    if (creatorName) links.append(node('p',creatorName,'result-author'));
+    links.append(profileLink,status);
     share.append(gameLink,links);
     return share;
   }
@@ -477,108 +770,140 @@
     const rankActions = node('div',undefined,'result-actions');
     const consent = node('div',undefined,'result-consent');
     consent.hidden = true;
-    const score = Math.min(wins,16_777_215);
+    const position = node('p','正在查询我的全站排名…','rank-note');
+    position.setAttribute('role','status');
     const isCurrent = ()=>extras.isConnected && ui('dialog').open;
-    const sharingNote = '公开 B 站昵称和累计胜场，本次打开游戏期间会自动同步新增胜场。';
-    function showPublished(knownScore, rank) {
-      const position = rank?.ranked ? ` · 第 ${numberFormat.format(rank.rank)} 名` : '';
-      status.textContent = `B 站总榜已收录 ${numberFormat.format(knownScore)} 次胜场${position}。`;
+    const sharingNote = '公开 B 站昵称、累计胜场、职场反抗次数和当前胜率。公开胜局计入全站统计。';
+    const publish = button('公开成绩',publishScore,undefined,true);
+
+    function showRank(rank) {
+      result.rank = rank;
+      position.textContent = rank.ranked
+        ? `我的全站排名：第 ${numberFormat.format(rank.rank)} 名 · 气走领导 ${numberFormat.format(rank.score)} 次`
+        : '我的全站排名：尚未上榜';
     }
 
-    async function refreshPublishedRank() {
-      try {
-        const rank = await toyRanks.read('getMyRank');
-        if (rank.ranked && rank.score>=result.publishedScore) showPublished(rank.score,rank);
-      } catch {
-        // The successful submission is already confirmed.
-      }
+    function showError(error) {
+      status.textContent = rankIsThrottled(error) ? '请求较多，请稍后重试。' : ({
+        user_denied:'你已取消公开成绩。',
+        not_logged_in:'请登录 B 站后再公开成绩。',
+        unsupported:bilibiliPage ? '当前页面无法提交成绩，请通过已发布的 B 站游戏页打开。' : '在 B 站打开游戏后可公开胜场。',
+      })[error?.type] ?? '战绩暂未同步，请稍后重试。';
     }
 
-    async function submitWins() {
-      try {
-        const response = await toyRanks.submit(score);
-        result.publishedScore = response.score;
-        rankSharing = 'public';
-        return response.score;
-      } catch (error) {
-        if (error?.type==='user_denied' || error?.type==='not_logged_in') rankSharing = 'private';
+    function watchSync(request) {
+      publish.disabled = true;
+      status.textContent = '正在同步战绩…';
+      request.then((rank)=>{
+        if (!isCurrent()) return;
+        showRank(rank);
+        status.textContent = '';
+      }).catch((error)=>{
+        if (!isCurrent()) return;
+        publish.textContent = '重试同步';
+        publish.disabled = false;
+        showError(error);
+      });
+    }
+
+    function syncResult(score) {
+      updateGlobalCounters(result);
+      result.syncRequest ??= syncAccount(score).catch((error)=>{
+        result.syncRequest = undefined;
         throw error;
-      }
+      });
+      watchSync(result.syncRequest);
     }
 
-    function publishScore(showRankings) {
+    function publishScore() {
       consent.hidden = true;
       rankActions.hidden = false;
       status.hidden = false;
+      if (rankSharing === 'public') {
+        syncResult(result.rank?.score ?? 0);
+        return;
+      }
+
       publish.disabled = true;
-      status.textContent = '正在提交，请按 B 站提示确认。';
-      result.submission ??= submitWins();
-      showSubmission(result.submission,showRankings);
+      status.textContent = '正在请求 B 站授权…';
+      // The first submit must run directly from the click, before any asynchronous reads.
+      result.permission ??= toyRanks.submit(0).then(({score})=>{
+        rankSharing = 'public';
+        rememberPublishedWins(score);
+        return score;
+      }).finally(()=>{ result.permission = undefined; });
+      watchPermission(result.permission);
     }
 
-    const publish = button('公开成绩',()=>publishScore(true),undefined,true);
+    function watchPermission(request) {
+      request.then(syncResult).catch((error)=>{
+        if (error?.type==='user_denied' || error?.type==='not_logged_in') rankSharing = 'private';
+        if (!isCurrent()) return;
+        publish.disabled = false;
+        position.textContent = error?.type==='not_logged_in' ? '我的全站排名：请先登录 B 站' : position.textContent;
+        showError(error);
+      });
+    }
+
     const decline = button('暂不公开',()=>{
       rankSharing = 'private';
       consent.hidden = true;
       rankActions.hidden = false;
       status.hidden = false;
-      status.textContent = '本局战绩已保留。' + sharingNote;
+      status.textContent = '你选择了暂不公开成绩。';
       publish.focus({preventScroll:true});
     });
     const choiceActions = node('div',undefined,'result-actions');
-    choiceActions.append(button('同意并公开',()=>publishScore(true),'primary'),decline);
+    choiceActions.append(button('同意并公开',publishScore,'primary'),decline);
     consent.append(node('strong','公开成绩并参与排名？'),node('p',sharingNote,'rank-note'),choiceActions);
 
-    async function showSubmission(submission, showRankings = false) {
-      try {
-        const publishedScore = await submission;
-        showPublished(publishedScore);
-        if (showRankings && isCurrent()) {
-          openRankings(openMatchResult);
-        } else {
-          refreshPublishedRank();
-        }
-      } catch (error) {
-        if (result.submission===submission) result.submission = undefined;
-        publish.disabled = false;
-        status.textContent = rankIsThrottled(error) ? '请求较多，请稍后再提交。' : ({
-          user_denied:'你已取消公开成绩。',
-          not_logged_in:'请登录 B 站后再提交。',
-          unsupported:'请在已发布的 B 站 Toy 内提交。',
-        })[error?.type] ?? '胜场暂时无法提交，请稍后再试。';
+    function offerPublication() {
+      publish.disabled = false;
+      status.textContent = sharingNote;
+      if (offerConsent && rankSharing==='ask' && consent.hidden) {
+        consent.hidden = false;
+        rankActions.hidden = true;
+        status.hidden = true;
+        decline.focus({preventScroll:true});
       }
     }
 
     toySdk.then(async (toy)=>{
-      if (!toy?.submitScore) {
-        status.textContent = '在 B 站打开游戏可公开胜场。';
-      } else if (result.publishedScore !== undefined) {
-        showPublished(result.publishedScore);
-        refreshPublishedRank();
-      } else if (result.submission) {
-        status.textContent = '正在提交…';
-        showSubmission(result.submission);
-      } else {
-        publish.disabled = score===0;
-        status.textContent = score ? sharingNote : '击败领导后即可公开成绩。';
-        const rank = await toyRanks.read('getMyRank').catch(()=>undefined);
-        if (!isCurrent() || result.submission) return;
-        if (rank?.ranked && rank.score>=score) {
-          publish.disabled = true;
-          showPublished(rank.score,rank);
-        } else if (offerConsent && score>0 && rankSharing==='public' && rank?.ranked) {
-          publishScore(false);
-        } else if (offerConsent && score>0 && (rankSharing==='ask' || rankSharing==='public' && rank && !rank.ranked)) {
-          consent.hidden = false;
-          rankActions.hidden = true;
-          status.hidden = true;
-          decline.focus({preventScroll:true});
-        }
+      if (!isCurrent()) return;
+      if (typeof toy?.submitScore !== 'function') {
+        showError({type:'unsupported'});
+        position.textContent = '我的全站排名：暂不可用';
+        return;
       }
+      if (result.permission) {
+        watchPermission(result.permission);
+        return;
+      }
+      if (result.rank) showRank(result.rank);
+      if (result.syncRequest) {
+        watchSync(result.syncRequest);
+        return;
+      }
+      publish.disabled = false;
+      try {
+        const rank = await readPersonalRank(true);
+        if (!isCurrent() || result.permission || result.syncRequest) return;
+        showRank(rank);
+        if (rank.ranked) {
+          rankSharing = 'public';
+          syncResult(rank.score);
+          return;
+        }
+      } catch (error) {
+        if (!isCurrent() || result.permission || result.syncRequest) return;
+        position.textContent = error?.type==='not_logged_in' ? '我的全站排名：请先登录 B 站' : '我的全站排名：暂不可用';
+      }
+      offerPublication();
+      syncAccount().catch(()=>{});
     });
     rankActions.append(publish,button('查看排名',()=>openRankings(openMatchResult)));
 
-    extras.append(node('h3','击败领导榜'),consent,status,rankActions,resultShare());
+    extras.append(node('h3','职场牛马杀上位榜'),position,consent,status,rankActions,resultShare());
     const resultPage = node('div',undefined,'result-page');
     resultPage.append(summary,extras);
     modal('对局结算',[resultPage]);
@@ -966,7 +1291,7 @@
     const x = to.left+to.width/2-from.left-from.width/2;
     const y = to.top+to.height/2-from.top-from.height/2;
     const scale = Math.min(to.width/from.width,to.height/from.height,1);
-    const duration = mode==='read' ? 420 : mode==='turbo' ? 45 : mode==='fast' ? 100 : 180;
+    const duration = landingDurations[mode] ?? 180;
     const animation = preview.animate([
       {transform:'none',opacity:1},
       {transform:`translate(${x}px,${y}px) scale(${scale})`,opacity:.4},
@@ -1465,23 +1790,9 @@
     pausePlayback();
     playback = null;
     playbackControls();
-    if (autoplay==='instant') finishAutoplay();
-    else if (autoplay && pending) commitChoice(OfficeGame.autoChoice(state,pending));
+    if (autoplay && pending) commitChoice(OfficeGame.autoChoice(state,pending));
     else if (tickReason==='card') landSpotlight(state.last);
     else step();
-  }
-
-  function finishAutoplay() {
-    let next = iterator.next(pending ? OfficeGame.autoChoice(state,pending) : undefined);
-    while (!next.done && next.value.reason!=='gameover') {
-      const event = next.value;
-      next = iterator.next(event.type==='choice' ? OfficeGame.autoChoice(state,event) : undefined);
-    }
-    pending = null;
-    picked = [];
-    narrated = state.log.length;
-    ui('delta-layer').replaceChildren();
-    presentStep(next);
   }
 
   function reviewHold() {
@@ -1493,14 +1804,14 @@
   const normalDelays = { cue:180, card:480, landed:500, draw:760, result:950, think:300, pass:350 };
   const aiDelays = { card:800, landed:800 };
   const readingDelays = { cue:1650, card:2000, draw:1050, result:4200, think:700, pass:850 };
+  const landingDurations = { read:420, fast:100, turbo:45, rapid:12 };
+  const paceMultiplier = { fast:2, turbo:8, rapid:16 };
 
   function presentationDelay(reason,mode) {
-    if (mode==='instant') return 1;
     const actor = state.last?.actor;
     const configured = (actor==='boss' || actor==='peer' ? aiDelays[reason] : undefined) ?? normalDelays[reason];
     if (mode==='read') return readingDelays[reason] ?? configured ?? 300;
-    const delay = configured ?? 180;
-    return mode==='turbo' ? delay / 8 : mode==='fast' ? delay / 2 : delay;
+    return (configured ?? 180) / (paceMultiplier[mode] ?? 1);
   }
 
   function schedulePlayback() {
@@ -1641,7 +1952,9 @@
     ui('opening').hidden = false;
     ui('dialog').close();
     ui('start-game').focus({preventScroll:true});
-    refreshOpeningStats();
+    renderOpeningWins();
+    if (!accountStats || rankReadError) refreshAccount();
+    refreshGlobalCounts();
   }
 
   function startMatch(tutorial) {
@@ -1655,6 +1968,10 @@
     if (ui('dialog').open) ui('dialog').close();
     matchResult = undefined;
     state = tutorial ? OfficeGame.tutorialGame() : OfficeGame.game();
+    if (!tutorial) {
+      startedFormalMatch = true;
+      if (rankSharing==='public') updateGlobalCounters();
+    }
     syncPlaybackMode();
     iterator = tutorial ? OfficeGame.practice(state) : OfficeGame.drive(state);
     pending = null;
@@ -1771,11 +2088,11 @@
       return;
     }
     const speeds = node('div',undefined,'result-actions');
-    for (const [mode,label] of [['normal','正常 1 倍'],['fast','加快 2 倍'],['turbo','飞快 8 倍'],['instant','直接看结果']]) {
+    for (const [mode,label] of [['normal','正常 1 倍'],['fast','加快 2 倍'],['turbo','飞快 8 倍'],['rapid','飞快 16 倍']]) {
       speeds.append(button(label,()=>{
         setPlaybackMode(pace,mode);
         ui('dialog').close();
-      },mode==='instant'?'primary':undefined));
+      }));
     }
     modal('托管节奏',[node('p','系统会接手出牌、响应和弃牌。直接关闭窗口会以 2 倍速继续。'),speeds]);
     setPlaybackMode(pace,'fast');
@@ -1948,6 +2265,15 @@
   refreshLayout();
   const toySdk = OfficeToy.loadSdk({ bilibiliPage,phoneLayout:isPhoneLayout() });
   const toyRanks = OfficeToy.createRankClient(toySdk);
+  const accountProgress = OfficeProgress.create(toyRanks,localStats.wins);
   toySdk.then(followToyContainer);
-  refreshOpeningStats();
+  ui('opening-account-refresh').addEventListener('click',refreshAccount);
+  refreshAccount();
+  refreshGlobalCounts();
+  document.addEventListener('visibilitychange',()=>{
+    if (document.visibilityState==='visible' && !ui('opening').hidden) {
+      refreshAccount();
+      refreshGlobalCounts();
+    }
+  });
 })();

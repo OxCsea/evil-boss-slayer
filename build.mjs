@@ -2,7 +2,7 @@ import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 
 const local = (path) => new URL(path, import.meta.url);
 const read = (path) => readFile(local(path), 'utf8');
-const scriptSources = ['game.js', 'audio.js', 'toy.js', 'interface.js'];
+const scriptSources = ['game.js', 'audio.js', 'toy.js', 'progress.js', 'interface.js'];
 const [reference, faces, html, styles, ...scripts] = await Promise.all([
   read('docs/card_reference.md'),
   read('src/card-faces.txt'),

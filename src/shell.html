@@ -15,9 +15,10 @@
     <div class="opening-hero">
       <img class="opening-cover" src="./images/cover.jpg" width="1200" height="900" alt="职场牛马杀 · 单机卡牌游戏">
       <div class="opening-ranks">
-        <p class="opening-metric opening-leader" id="opening-leader" aria-live="polite" hidden>全站榜首 <strong id="opening-leader-count"></strong></p>
+        <p class="opening-metric opening-global" id="opening-global-players" title="包含历史补录人数，以及后续按账号统计的公开参与人数" aria-live="polite" hidden>已有<strong id="opening-global-players-count"></strong>位玩家敢于反抗</p>
+        <p class="opening-metric opening-global" id="opening-global-wins" title="包含历史补录胜场，以及后续计入的公开胜局" aria-live="polite" hidden>全站共气走领导<strong id="opening-global-wins-count"></strong>次</p>
         <div class="opening-ranking-row">
-          <p class="opening-metric opening-stats" aria-live="polite">击败领导 <strong id="opening-wins">0</strong> 次</p>
+          <button id="opening-account-refresh" class="opening-metric opening-stats" type="button">我的累计胜场<span aria-live="polite"> <strong id="opening-wins">*</strong> 次</span></button>
           <button id="opening-rankings" type="button">查看排名</button>
         </div>
       </div>
@@ -41,7 +42,7 @@
         <div><dt>共用牌堆</dt><dd id="shared-count"></dd></div>
       </dl>
       <div class="turn-context" role="status"><b id="round"></b><span id="actor"></span></div>
-      <label class="pace-control">节奏 <select id="pace"><option value="normal" selected>正常 (1x)</option><option value="read" data-manual>细看（等你继续）</option><option value="fast">快速 (2x)</option><option value="pause" data-manual>暂停观察</option><option value="turbo" data-autoplay hidden disabled>飞快 (8x)</option><option value="instant" data-autoplay hidden disabled>直接看结果</option></select></label>
+      <label class="pace-control">节奏 <select id="pace"><option value="normal" selected>正常 (1x)</option><option value="read" data-manual>细看（等你继续）</option><option value="fast">快速 (2x)</option><option value="pause" data-manual>暂停观察</option><option value="turbo" data-autoplay hidden disabled>飞快 (8x)</option><option value="rapid" data-autoplay hidden disabled>飞快 (16x)</option></select></label>
     </div>
     <section class="board" aria-label="三人牌桌">
       <div id="boss" class="seat boss"><div id="boss-plays" class="round-plays" aria-label="领导本轮出牌"></div></div>
